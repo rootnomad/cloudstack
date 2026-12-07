@@ -63,7 +63,7 @@ public class LibvirtComputingResourceGpuHostTest {
 
     @Test
     public void validateGpuBusAddressRejectsShellAndPathInput() {
-        for (String bad : Arrays.asList(null, "", "0000:01:00.0; reboot", "0000:01:00.0 -mig 0", "../../etc", "$(id)")) {
+        for (String bad : Arrays.asList(null, "", "0000:01:00.0; reboot", "0000:01:00.0 -mig 0", "../../etc", "$(id)", "17:00", "zz:00.0", "0000:01:00.0.1")) {
             try {
                 resource.validateGpuBusAddress(bad);
                 Assert.fail("accepted " + bad);
@@ -92,6 +92,7 @@ public class LibvirtComputingResourceGpuHostTest {
 
     @Test
     public void configureGpuMigEnablesMigCreatesTheInstancesAndReturnsTheLayout() {
+        doReturn("Disabled\n").when(resource).runGpuHostCommand("nvidia-smi -i " + BUS + " --query-gpu=mig.mode.current --format=csv,noheader 2>/dev/null");
         doReturn("").when(resource).runGpuHostCommandChecked(anyString());
         doReturn("GPU 0 MIG 1g.10gb").when(resource).runGpuHostCommand("nvidia-smi mig -i " + BUS + " -lgi");
 
@@ -106,6 +107,7 @@ public class LibvirtComputingResourceGpuHostTest {
     public void configureGpuMigOnlyEnablesMigWhenNoProfilesAreGiven() {
         doReturn("").when(resource).runGpuHostCommandChecked(anyString());
         doReturn("").when(resource).runGpuHostCommand(anyString());
+        doReturn("Disabled").when(resource).runGpuHostCommand("nvidia-smi -i " + BUS + " --query-gpu=mig.mode.current --format=csv,noheader 2>/dev/null");
 
         resource.configureGpuMig(BUS, true, Collections.emptyList());
 
@@ -119,12 +121,13 @@ public class LibvirtComputingResourceGpuHostTest {
         doThrow(new CloudRuntimeException("insufficient resources")).when(resource)
                 .runGpuHostCommandChecked("nvidia-smi mig -i " + BUS + " -cgi 7g.40gb -C");
         doReturn("").when(resource).runGpuHostCommand(anyString());
+        doReturn("Disabled").when(resource).runGpuHostCommand("nvidia-smi -i " + BUS + " --query-gpu=mig.mode.current --format=csv,noheader 2>/dev/null");
 
         try {
             resource.configureGpuMig(BUS, true, Collections.singletonList("7g.40gb"));
             Assert.fail("expected a failure");
         } catch (CloudRuntimeException e) {
-            Assert.assertTrue(e.getMessage().contains("rolled back MIG mode"));
+            Assert.assertTrue(e.getMessage().contains("MIG mode rolled back: insufficient resources"));
         }
         verify(resource).runGpuHostCommand("nvidia-smi -i " + BUS + " -mig 0");
     }
@@ -204,6 +207,7 @@ public class LibvirtComputingResourceGpuHostTest {
         Assert.assertEquals(5, readiness.size());
         verify(resource).runGpuHostCommand("grep -c '^vfio' /proc/modules 2>/dev/null || true");
         verify(resource).runGpuHostCommand("systemctl is-active nvidia-fabricmanager 2>/dev/null || echo inactive");
+        verify(resource).runGpuHostCommand(LibvirtComputingResource.SRIOV_CAPABLE_GPUS_COMMAND);
     }
 
     private MockedConstruction<Script> scriptReturning(String output, String error) {
@@ -238,6 +242,73 @@ public class LibvirtComputingResourceGpuHostTest {
             Assert.fail("expected a failure");
         } catch (CloudRuntimeException e) {
             Assert.assertTrue(e.getMessage().contains("exit 6"));
+        }
+    }
+
+    @Test
+    public void validateGpuBusAddressAddsTheDomainToAShortAddress() {
+        Assert.assertEquals("0000:17:00.0", resource.validateGpuBusAddress("17:00.0"));
+        Assert.assertEquals("0000:af:00.1", resource.validateGpuBusAddress("0000:AF:00.1"));
+    }
+
+    @Test
+    public void configureGpuMigRefusesAGpuWithoutMigSupport() {
+        doReturn("[N/A]\n").when(resource).runGpuHostCommand("nvidia-smi -i " + BUS + " --query-gpu=mig.mode.current --format=csv,noheader 2>/dev/null");
+
+        try {
+            resource.configureGpuMig(BUS, true, Collections.singletonList("1g.5gb"));
+            Assert.fail("expected a failure");
+        } catch (CloudRuntimeException e) {
+            Assert.assertTrue(e.getMessage().contains("does not support MIG"));
+        }
+        verify(resource, never()).runGpuHostCommandChecked(anyString());
+    }
+
+    @Test
+    public void configureSriovVfsUsesTheFullSysfsAddressForAShortBusAddress() {
+        String path = "/sys/bus/pci/devices/0000:17:00.0/sriov_numvfs";
+        doReturn("").when(resource).runGpuHostCommandChecked(anyString());
+        doReturn("2").when(resource).runGpuHostCommand("cat " + path + " 2>/dev/null");
+
+        Assert.assertEquals("2", resource.configureSriovVfs("17:00.0", 2));
+        verify(resource).runGpuHostCommandChecked("echo 0 > " + path + " 2>/dev/null; echo 2 > " + path);
+    }
+
+    @Test
+    public void parseNvidiaDriverVersionKeepsOnlyAVersion() {
+        Assert.assertEquals("580.196.07", LibvirtComputingResource.parseNvidiaDriverVersion("580.196.07\n"));
+        Assert.assertNull(LibvirtComputingResource.parseNvidiaDriverVersion(
+                "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.\n"));
+        Assert.assertNull(LibvirtComputingResource.parseNvidiaDriverVersion(null));
+        Assert.assertNull(LibvirtComputingResource.parseNvidiaDriverVersion(""));
+    }
+
+    @Test
+    public void prepareGpuHostReportsNoDriverBeforeWhenNvidiaSmiCannotTalkToTheDriver() {
+        doReturn("NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver.\n", "580.196.07\n")
+                .when(resource).runGpuHostCommand(LibvirtComputingResource.NVIDIA_DRIVER_VERSION_COMMAND);
+        doReturn("").when(resource).runGpuHostCommandChecked("/opt/gpu-prep.sh", LibvirtComputingResource.GPU_HOST_PREP_TIMEOUT);
+
+        Map<String, String> result = resource.prepareGpuHost("/opt/gpu-prep.sh");
+
+        Assert.assertNull(result.get("driver_before"));
+        Assert.assertEquals("580.196.07", result.get("driver_after"));
+    }
+
+    @Test
+    public void runGpuHostCommandCheckedKeepsOnlyTheTailOfALongFailure() {
+        StringBuilder output = new StringBuilder();
+        for (int i = 0; i < 400; i++) {
+            output.append("apt progress line ").append(i).append('\n');
+        }
+        output.append("modprobe: ERROR: could not insert 'nvidia': No such device");
+        try (MockedConstruction<Script> ignored = scriptReturning("", output.toString())) {
+            resource.runGpuHostCommandChecked("/opt/gpu-prep.sh");
+            Assert.fail("expected a failure");
+        } catch (CloudRuntimeException e) {
+            Assert.assertTrue(e.getMessage().endsWith("could not insert 'nvidia': No such device"));
+            Assert.assertTrue(e.getMessage().length() < LibvirtComputingResource.GPU_HOST_ERROR_OUTPUT_LIMIT + 200);
+            Assert.assertFalse(e.getMessage().contains("apt progress line 0\n"));
         }
     }
 }

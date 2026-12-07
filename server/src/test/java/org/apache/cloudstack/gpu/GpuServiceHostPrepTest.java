@@ -398,4 +398,50 @@ public class GpuServiceHostPrepTest {
             Assert.assertTrue(e.getMessage().contains("no answer from agent"));
         }
     }
+
+    @Test(expected = CloudRuntimeException.class)
+    public void configureSriovVfsFindsADeviceStoredWithoutTheDomainWhenGivenTheFullAddress() throws Exception {
+        kvmHostUp();
+        when(gpuDeviceDao.findByHostIdAndBusAddress(HOST_ID, "01:00.0")).thenReturn(deviceAssignedTo(11L));
+
+        try {
+            gpuService.configureSriovVfs(sriovCmd(4));
+        } finally {
+            verify(agentManager, never()).send(anyLong(), any(ConfigureSriovVfsCommand.class));
+        }
+    }
+
+    @Test
+    public void findGpuDeviceByBusAddressFindsADeviceStoredWithTheDomainWhenGivenTheShortAddress() {
+        HostVO host = mock(HostVO.class);
+        when(host.getId()).thenReturn(HOST_ID);
+        GpuDeviceVO device = deviceAssignedTo(null);
+        when(gpuDeviceDao.findByHostIdAndBusAddress(HOST_ID, "0000:01:00.0")).thenReturn(device);
+
+        Assert.assertSame(device, gpuService.findGpuDeviceByBusAddress(host, "01:00.0"));
+    }
+
+    @Test
+    public void configureGpuMigRejectsAnInvalidBusAddressWithoutContactingTheHost() throws Exception {
+        kvmHostUp();
+        ConfigureGpuMigCmd cmd = mock(ConfigureGpuMigCmd.class);
+        when(cmd.getHostId()).thenReturn(HOST_ID);
+        when(cmd.getBusAddress()).thenReturn("17:00.0;reboot");
+
+        try {
+            gpuService.configureGpuMig(cmd);
+            Assert.fail("expected a failure");
+        } catch (InvalidParameterValueException e) {
+            Assert.assertTrue(e.getMessage().startsWith("Invalid GPU PCI bus address"));
+        }
+        verify(agentManager, never()).send(anyLong(), any(ConfigureGpuMigCommand.class));
+    }
+
+    @Test(expected = InvalidParameterValueException.class)
+    public void configureSriovVfsReportsAGpuInUseAsAnInvalidParameter() throws Exception {
+        kvmHostUp();
+        when(gpuDeviceDao.findByHostIdAndBusAddress(HOST_ID, BUS)).thenReturn(deviceAssignedTo(9L));
+
+        gpuService.configureSriovVfs(sriovCmd(4));
+    }
 }

@@ -137,6 +137,9 @@ public class GpuServiceImpl extends ManagerBase implements GpuService, Pluggable
     @Inject
     private AgentManager agentManager;
 
+    private static final String SHORT_PCI_ADDRESS = "[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\\.[0-7]";
+    private static final String FULL_PCI_ADDRESS = "[0-9a-fA-F]{4}:" + SHORT_PCI_ADDRESS;
+
     protected static final ConfigKey<String> GpuHostPrepScript = new ConfigKey<>(String.class,
             "gpu.host.prep.script", "Advanced", "",
             "Path on the KVM host to an operator-provided, idempotent GPU preparation script (for example "
@@ -801,22 +804,36 @@ public class GpuServiceImpl extends ManagerBase implements GpuService, Pluggable
     }
 
     protected void assertGpuBusNotInUse(HostVO host, String busAddress) {
-        GpuDeviceVO device = gpuDeviceDao.findByHostIdAndBusAddress(host.getId(), busAddress);
+        if (busAddress == null || !(busAddress.matches(SHORT_PCI_ADDRESS) || busAddress.matches(FULL_PCI_ADDRESS))) {
+            throw new InvalidParameterValueException(String.format(
+                    "Invalid GPU PCI bus address %s; expected bus:device.function or domain:bus:device.function", busAddress));
+        }
+        GpuDeviceVO device = findGpuDeviceByBusAddress(host, busAddress);
         if (device == null) {
             return;
         }
         if (device.getVmId() != null) {
-            throw new CloudRuntimeException(String.format(
+            throw new InvalidParameterValueException(String.format(
                     "GPU %s on host %s is assigned to VM %d; detach it before reconfiguring",
                     busAddress, host, device.getVmId()));
         }
         for (GpuDeviceVO child : gpuDeviceDao.listByParentGpuDeviceId(device.getId())) {
             if (child.getVmId() != null) {
-                throw new CloudRuntimeException(String.format(
+                throw new InvalidParameterValueException(String.format(
                         "GPU %s on host %s has a partition assigned to VM %d; detach it before reconfiguring",
                         busAddress, host, child.getVmId()));
             }
         }
+    }
+
+    protected GpuDeviceVO findGpuDeviceByBusAddress(HostVO host, String busAddress) {
+        GpuDeviceVO device = gpuDeviceDao.findByHostIdAndBusAddress(host.getId(), busAddress);
+        if (device == null && StringUtils.startsWithIgnoreCase(busAddress, "0000:")) {
+            device = gpuDeviceDao.findByHostIdAndBusAddress(host.getId(), busAddress.substring(5));
+        } else if (device == null && busAddress != null && busAddress.matches(SHORT_PCI_ADDRESS)) {
+            device = gpuDeviceDao.findByHostIdAndBusAddress(host.getId(), "0000:" + busAddress);
+        }
+        return device;
     }
 
     @Override

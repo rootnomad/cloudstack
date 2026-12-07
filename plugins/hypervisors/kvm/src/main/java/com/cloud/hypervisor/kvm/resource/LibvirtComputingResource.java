@@ -2229,6 +2229,10 @@ public class LibvirtComputingResource extends ServerResourceBase implements Serv
 
     protected static final String NVIDIA_DRIVER_VERSION_COMMAND = "nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1";
     protected static final Duration GPU_HOST_PREP_TIMEOUT = Duration.standardMinutes(30);
+    protected static final String SRIOV_CAPABLE_GPUS_COMMAND = "for d in /sys/bus/pci/devices/*; do "
+            + "[ \"$(cat $d/sriov_totalvfs 2>/dev/null || echo 0)\" -gt 0 ] && case $(cat $d/class) in 0x03*) echo $d;; esac; "
+            + "done | wc -l";
+    protected static final int GPU_HOST_ERROR_OUTPUT_LIMIT = 2000;
 
     protected String runGpuHostCommand(String bashCommand) {
         final Script command = new Script("/bin/bash", Duration.standardSeconds(30), LOGGER);
@@ -2250,9 +2254,18 @@ public class LibvirtComputingResource extends ServerResourceBase implements Serv
         OutputInterpreter.AllLinesParser parser = new OutputInterpreter.AllLinesParser();
         String result = command.execute(parser);
         if (result != null) {
-            throw new CloudRuntimeException("GPU host command failed [" + bashCommand + "]: " + result);
+            String output = result.trim();
+            if (output.length() > GPU_HOST_ERROR_OUTPUT_LIMIT) {
+                output = "..." + StringUtils.right(output, GPU_HOST_ERROR_OUTPUT_LIMIT);
+            }
+            throw new CloudRuntimeException("GPU host command failed [" + bashCommand + "]: " + output);
         }
         return parser.getLines();
+    }
+
+    protected static String parseNvidiaDriverVersion(String output) {
+        String version = StringUtils.trimToNull(output);
+        return version != null && version.matches("\\d+(\\.\\d+)+") ? version : null;
     }
 
     public Map<String, String> prepareGpuHost(String prepScript) {
@@ -2260,18 +2273,18 @@ public class LibvirtComputingResource extends ServerResourceBase implements Serv
             throw new CloudRuntimeException("No GPU host preparation script configured");
         }
         Map<String, String> result = new HashMap<>();
-        result.put("driver_before", runGpuHostCommand(NVIDIA_DRIVER_VERSION_COMMAND));
+        result.put("driver_before", parseNvidiaDriverVersion(runGpuHostCommand(NVIDIA_DRIVER_VERSION_COMMAND)));
         runGpuHostCommandChecked(prepScript, GPU_HOST_PREP_TIMEOUT);
-        result.put("driver_after", runGpuHostCommand(NVIDIA_DRIVER_VERSION_COMMAND));
+        result.put("driver_after", parseNvidiaDriverVersion(runGpuHostCommand(NVIDIA_DRIVER_VERSION_COMMAND)));
         return result;
     }
 
     public Map<String, String> getGpuHostReadiness() {
         Map<String, String> readiness = new HashMap<>();
-        readiness.put("driver_version", runGpuHostCommand(NVIDIA_DRIVER_VERSION_COMMAND));
+        readiness.put("driver_version", parseNvidiaDriverVersion(runGpuHostCommand(NVIDIA_DRIVER_VERSION_COMMAND)));
         readiness.put("iommu_groups", runGpuHostCommand("ls /sys/kernel/iommu_groups 2>/dev/null | wc -l"));
         readiness.put("vfio_modules", runGpuHostCommand("grep -c '^vfio' /proc/modules 2>/dev/null || true"));
-        readiness.put("sriov_capable_devices", runGpuHostCommand("find /sys/bus/pci/devices -name sriov_totalvfs 2>/dev/null | wc -l"));
+        readiness.put("sriov_capable_devices", runGpuHostCommand(SRIOV_CAPABLE_GPUS_COMMAND));
         readiness.put("fabric_manager", runGpuHostCommand("systemctl is-active nvidia-fabricmanager 2>/dev/null || echo inactive"));
         return readiness;
     }
@@ -2279,6 +2292,12 @@ public class LibvirtComputingResource extends ServerResourceBase implements Serv
     public String configureGpuMig(String busAddress, boolean migEnabled, List<String> profiles) {
         String bus = validateGpuBusAddress(busAddress);
         if (migEnabled) {
+            String migMode = StringUtils.trimToEmpty(runGpuHostCommand(
+                    "nvidia-smi -i " + bus + " --query-gpu=mig.mode.current --format=csv,noheader 2>/dev/null"));
+            if (!migMode.equalsIgnoreCase("Enabled") && !migMode.equalsIgnoreCase("Disabled")) {
+                throw new CloudRuntimeException("GPU " + bus + " does not support MIG or its NVIDIA driver is not loaded"
+                        + " (mig.mode.current: " + migMode + ")");
+            }
             runGpuHostCommandChecked("nvidia-smi -i " + bus + " -mig 1");
             if (CollectionUtils.isNotEmpty(profiles)) {
                 try {
@@ -2286,7 +2305,7 @@ public class LibvirtComputingResource extends ServerResourceBase implements Serv
                 } catch (CloudRuntimeException e) {
                     runGpuHostCommand("nvidia-smi -i " + bus + " -mig 0");
                     throw new CloudRuntimeException("Failed to create MIG instances on GPU " + bus
-                            + "; rolled back MIG mode", e);
+                            + ", MIG mode rolled back: " + e.getMessage(), e);
                 }
             }
         } else {
@@ -2308,10 +2327,13 @@ public class LibvirtComputingResource extends ServerResourceBase implements Serv
     }
 
     protected String validateGpuBusAddress(String busAddress) {
-        if (busAddress == null || !busAddress.matches("[0-9a-fA-F:.]+")) {
-            throw new CloudRuntimeException("Invalid GPU PCI bus address: " + busAddress);
+        if (busAddress != null && busAddress.matches("[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\\.[0-7]")) {
+            return "0000:" + busAddress.toLowerCase();
         }
-        return busAddress;
+        if (busAddress != null && busAddress.matches("[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\\.[0-7]")) {
+            return busAddress.toLowerCase();
+        }
+        throw new CloudRuntimeException("Invalid GPU PCI bus address: " + busAddress);
     }
 
     protected String validateMigProfiles(List<String> profiles) {

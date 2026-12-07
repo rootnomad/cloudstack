@@ -40,7 +40,7 @@ public class GpuHostReadinessResponse extends BaseResponse {
     private Boolean vfioLoaded;
 
     @SerializedName(ApiConstants.GPU_SRIOV_CAPABLE_DEVICES)
-    @Param(description = "number of PCI devices on the host that advertise SR-IOV")
+    @Param(description = "number of GPUs on the host that advertise SR-IOV")
     private Integer sriovCapableDevices;
 
     @SerializedName(ApiConstants.GPU_FABRIC_MANAGER_ACTIVE)
