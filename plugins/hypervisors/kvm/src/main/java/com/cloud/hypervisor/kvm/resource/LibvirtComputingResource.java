@@ -2227,6 +2227,102 @@ public class LibvirtComputingResource extends ServerResourceBase implements Serv
         return parseGpuDevicesFromResult(result);
     }
 
+    protected static final String NVIDIA_DRIVER_VERSION_COMMAND = "nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1";
+    protected static final Duration GPU_HOST_PREP_TIMEOUT = Duration.standardMinutes(30);
+
+    protected String runGpuHostCommand(String bashCommand) {
+        final Script command = new Script("/bin/bash", Duration.standardSeconds(30), LOGGER);
+        command.add("-c");
+        command.add(bashCommand);
+        OutputInterpreter.AllLinesParser parser = new OutputInterpreter.AllLinesParser();
+        command.execute(parser);
+        return parser.getLines();
+    }
+
+    protected String runGpuHostCommandChecked(String bashCommand) {
+        return runGpuHostCommandChecked(bashCommand, Duration.standardSeconds(60));
+    }
+
+    protected String runGpuHostCommandChecked(String bashCommand, Duration timeout) {
+        final Script command = new Script("/bin/bash", timeout, LOGGER);
+        command.add("-c");
+        command.add(bashCommand);
+        OutputInterpreter.AllLinesParser parser = new OutputInterpreter.AllLinesParser();
+        String result = command.execute(parser);
+        if (result != null) {
+            throw new CloudRuntimeException("GPU host command failed [" + bashCommand + "]: " + result);
+        }
+        return parser.getLines();
+    }
+
+    public Map<String, String> prepareGpuHost(String prepScript) {
+        if (StringUtils.isBlank(prepScript)) {
+            throw new CloudRuntimeException("No GPU host preparation script configured");
+        }
+        Map<String, String> result = new HashMap<>();
+        result.put("driver_before", runGpuHostCommand(NVIDIA_DRIVER_VERSION_COMMAND));
+        runGpuHostCommandChecked(prepScript, GPU_HOST_PREP_TIMEOUT);
+        result.put("driver_after", runGpuHostCommand(NVIDIA_DRIVER_VERSION_COMMAND));
+        return result;
+    }
+
+    public Map<String, String> getGpuHostReadiness() {
+        Map<String, String> readiness = new HashMap<>();
+        readiness.put("driver_version", runGpuHostCommand(NVIDIA_DRIVER_VERSION_COMMAND));
+        readiness.put("iommu_groups", runGpuHostCommand("ls /sys/kernel/iommu_groups 2>/dev/null | wc -l"));
+        readiness.put("vfio_modules", runGpuHostCommand("grep -c '^vfio' /proc/modules 2>/dev/null || true"));
+        readiness.put("sriov_capable_devices", runGpuHostCommand("find /sys/bus/pci/devices -name sriov_totalvfs 2>/dev/null | wc -l"));
+        readiness.put("fabric_manager", runGpuHostCommand("systemctl is-active nvidia-fabricmanager 2>/dev/null || echo inactive"));
+        return readiness;
+    }
+
+    public String configureGpuMig(String busAddress, boolean migEnabled, List<String> profiles) {
+        String bus = validateGpuBusAddress(busAddress);
+        if (migEnabled) {
+            runGpuHostCommandChecked("nvidia-smi -i " + bus + " -mig 1");
+            if (CollectionUtils.isNotEmpty(profiles)) {
+                try {
+                    runGpuHostCommandChecked("nvidia-smi mig -i " + bus + " -cgi " + validateMigProfiles(profiles) + " -C");
+                } catch (CloudRuntimeException e) {
+                    runGpuHostCommand("nvidia-smi -i " + bus + " -mig 0");
+                    throw new CloudRuntimeException("Failed to create MIG instances on GPU " + bus
+                            + "; rolled back MIG mode", e);
+                }
+            }
+        } else {
+            runGpuHostCommand("nvidia-smi mig -i " + bus + " -dci");
+            runGpuHostCommand("nvidia-smi mig -i " + bus + " -dgi");
+            runGpuHostCommandChecked("nvidia-smi -i " + bus + " -mig 0");
+        }
+        return runGpuHostCommand("nvidia-smi mig -i " + bus + " -lgi");
+    }
+
+    public String configureSriovVfs(String busAddress, int numVfs) {
+        String bus = validateGpuBusAddress(busAddress);
+        if (numVfs < 0) {
+            throw new CloudRuntimeException("Number of VFs must be zero or greater, got " + numVfs);
+        }
+        String path = "/sys/bus/pci/devices/" + bus + "/sriov_numvfs";
+        runGpuHostCommandChecked("echo 0 > " + path + " 2>/dev/null; echo " + numVfs + " > " + path);
+        return runGpuHostCommand("cat " + path + " 2>/dev/null");
+    }
+
+    protected String validateGpuBusAddress(String busAddress) {
+        if (busAddress == null || !busAddress.matches("[0-9a-fA-F:.]+")) {
+            throw new CloudRuntimeException("Invalid GPU PCI bus address: " + busAddress);
+        }
+        return busAddress;
+    }
+
+    protected String validateMigProfiles(List<String> profiles) {
+        for (String profile : profiles) {
+            if (profile == null || !profile.matches("[0-9a-zA-Z.+]+")) {
+                throw new CloudRuntimeException("Invalid MIG profile: " + profile);
+            }
+        }
+        return String.join(",", profiles);
+    }
+
     protected List<VgpuTypesInfo> parseGpuDevicesFromResult(String result) {
         List<VgpuTypesInfo> gpuDevices = new ArrayList<>();
         try {

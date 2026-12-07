@@ -26,7 +26,11 @@ import org.apache.cloudstack.api.command.admin.gpu.CreateGpuDeviceCmd;
 import org.apache.cloudstack.api.command.admin.gpu.CreateVgpuProfileCmd;
 import org.apache.cloudstack.api.command.admin.gpu.DeleteGpuCardCmd;
 import org.apache.cloudstack.api.command.admin.gpu.DeleteGpuDeviceCmd;
+import org.apache.cloudstack.api.command.admin.gpu.ConfigureGpuMigCmd;
+import org.apache.cloudstack.api.command.admin.gpu.ConfigureSriovVfsCmd;
 import org.apache.cloudstack.api.command.admin.gpu.DeleteVgpuProfileCmd;
+import org.apache.cloudstack.api.command.admin.gpu.GetGpuHostReadinessCmd;
+import org.apache.cloudstack.api.command.admin.gpu.PrepareGpuHostCmd;
 import org.apache.cloudstack.api.command.admin.gpu.UnmanageGpuDeviceCmd;
 import org.apache.cloudstack.api.command.admin.gpu.DiscoverGpuDevicesCmd;
 import org.apache.cloudstack.api.command.admin.gpu.ManageGpuDeviceCmd;
@@ -38,6 +42,8 @@ import org.apache.cloudstack.api.command.user.gpu.ListGpuCardsCmd;
 import org.apache.cloudstack.api.command.user.gpu.ListVgpuProfilesCmd;
 import org.apache.cloudstack.api.response.GpuCardResponse;
 import org.apache.cloudstack.api.response.GpuDeviceResponse;
+import org.apache.cloudstack.api.response.GpuHostReadinessResponse;
+import org.apache.cloudstack.api.response.PrepareGpuHostResponse;
 import org.apache.cloudstack.api.response.ListResponse;
 import org.apache.cloudstack.api.response.VgpuProfileResponse;
 import org.apache.cloudstack.framework.config.ConfigKey;
@@ -107,6 +113,27 @@ public interface GpuService extends Manager {
      * @return The list of GPU devices.
      */
     ListResponse<GpuDeviceResponse> discoverGpuDevices(DiscoverGpuDevicesCmd cmd);
+
+    /**
+     * Configure MIG on a GPU device's host. Returns the resulting MIG instance layout.
+     */
+    String configureGpuMig(ConfigureGpuMigCmd cmd);
+
+    /**
+     * Enable SR-IOV virtual functions on a GPU device's host. Returns the resulting VF count.
+     */
+    String configureSriovVfs(ConfigureSriovVfsCmd cmd);
+
+    /**
+     * Report a host's readiness to host GPUs: NVIDIA driver, IOMMU, vfio, SR-IOV and fabric manager.
+     */
+    GpuHostReadinessResponse getGpuHostReadiness(GetGpuHostReadinessCmd cmd);
+
+    /**
+     * Run the operator-configured GPU host preparation script on a host and report the driver version
+     * before and after.
+     */
+    PrepareGpuHostResponse prepareGpuHost(PrepareGpuHostCmd cmd);
 
     /**
      * Check if GPU devices are available for a VM on a host by checking the number of available GPU devices for the

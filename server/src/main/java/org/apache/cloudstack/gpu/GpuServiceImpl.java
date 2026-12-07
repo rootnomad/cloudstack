@@ -16,11 +16,22 @@
 // under the License.
 package org.apache.cloudstack.gpu;
 
+import com.cloud.agent.AgentManager;
+import com.cloud.agent.api.Answer;
+import com.cloud.agent.api.Command;
+import com.cloud.agent.api.ConfigureGpuMigCommand;
+import com.cloud.agent.api.ConfigureSriovVfsCommand;
+import com.cloud.agent.api.GetGpuHostReadinessAnswer;
+import com.cloud.agent.api.GetGpuHostReadinessCommand;
+import com.cloud.agent.api.PrepareGpuHostAnswer;
+import com.cloud.agent.api.PrepareGpuHostCommand;
 import com.cloud.agent.api.VgpuTypesInfo;
 import com.cloud.agent.api.to.GPUDeviceTO;
 import com.cloud.event.ActionEvent;
 import com.cloud.event.EventTypes;
+import com.cloud.exception.AgentUnavailableException;
 import com.cloud.exception.InvalidParameterValueException;
+import com.cloud.exception.OperationTimedoutException;
 import com.cloud.gpu.GpuCardVO;
 import com.cloud.gpu.GpuDeviceVO;
 import com.cloud.gpu.VgpuProfileVO;
@@ -31,6 +42,7 @@ import com.cloud.host.Host;
 import com.cloud.host.HostVO;
 import com.cloud.host.Status;
 import com.cloud.host.dao.HostDao;
+import com.cloud.hypervisor.Hypervisor;
 import com.cloud.resource.ResourceManager;
 import com.cloud.service.ServiceOfferingVO;
 import com.cloud.service.dao.ServiceOfferingDao;
@@ -58,6 +70,10 @@ import org.apache.cloudstack.api.command.admin.gpu.DeleteGpuCardCmd;
 import org.apache.cloudstack.api.command.admin.gpu.DeleteGpuDeviceCmd;
 import org.apache.cloudstack.api.command.admin.gpu.DeleteVgpuProfileCmd;
 import org.apache.cloudstack.api.command.admin.gpu.DiscoverGpuDevicesCmd;
+import org.apache.cloudstack.api.command.admin.gpu.ConfigureGpuMigCmd;
+import org.apache.cloudstack.api.command.admin.gpu.ConfigureSriovVfsCmd;
+import org.apache.cloudstack.api.command.admin.gpu.GetGpuHostReadinessCmd;
+import org.apache.cloudstack.api.command.admin.gpu.PrepareGpuHostCmd;
 import org.apache.cloudstack.api.command.admin.gpu.ListGpuDevicesCmdByAdmin;
 import org.apache.cloudstack.api.command.admin.gpu.ManageGpuDeviceCmd;
 import org.apache.cloudstack.api.command.admin.gpu.UnmanageGpuDeviceCmd;
@@ -69,6 +85,8 @@ import org.apache.cloudstack.api.command.user.gpu.ListGpuDevicesCmd;
 import org.apache.cloudstack.api.command.user.gpu.ListVgpuProfilesCmd;
 import org.apache.cloudstack.api.response.GpuCardResponse;
 import org.apache.cloudstack.api.response.GpuDeviceResponse;
+import org.apache.cloudstack.api.response.GpuHostReadinessResponse;
+import org.apache.cloudstack.api.response.PrepareGpuHostResponse;
 import org.apache.cloudstack.api.response.ListResponse;
 import org.apache.cloudstack.api.response.VgpuProfileResponse;
 import org.apache.cloudstack.framework.config.ConfigKey;
@@ -116,6 +134,15 @@ public class GpuServiceImpl extends ManagerBase implements GpuService, Pluggable
     @Inject
     private ResourceManager resourceManager;
 
+    @Inject
+    private AgentManager agentManager;
+
+    protected static final ConfigKey<String> GpuHostPrepScript = new ConfigKey<>(String.class,
+            "gpu.host.prep.script", "Advanced", "",
+            "Path on the KVM host to an operator-provided, idempotent GPU preparation script (for example "
+                    + "NVIDIA driver install) run by prepareGpuHost. Empty disables host preparation.",
+            true, ConfigKey.Scope.Cluster, null);
+
     @Override
     public boolean configure(String name, java.util.Map<String, Object> params) throws ConfigurationException {
         logger.info("Configuring GpuServiceImpl: {}", name);
@@ -146,6 +173,10 @@ public class GpuServiceImpl extends ManagerBase implements GpuService, Pluggable
         cmdList.add(CreateGpuDeviceCmd.class);
         cmdList.add(UpdateGpuDeviceCmd.class);
         cmdList.add(DeleteGpuDeviceCmd.class);
+        cmdList.add(GetGpuHostReadinessCmd.class);
+        cmdList.add(ConfigureGpuMigCmd.class);
+        cmdList.add(ConfigureSriovVfsCmd.class);
+        cmdList.add(PrepareGpuHostCmd.class);
 
         return cmdList;
     }
@@ -157,7 +188,7 @@ public class GpuServiceImpl extends ManagerBase implements GpuService, Pluggable
 
     @Override
     public ConfigKey<?>[] getConfigKeys() {
-        return new ConfigKey<?>[]{GpuDetachOnStop};
+        return new ConfigKey<?>[]{GpuDetachOnStop, GpuHostPrepScript};
     }
 
     @Override
@@ -734,16 +765,151 @@ public class GpuServiceImpl extends ManagerBase implements GpuService, Pluggable
             throw new InvalidParameterValueException(String.format("Host [%s] is not in Up status", host));
         }
 
-        // Get GPU stats on the host and update GPU details
-        // getGPUStatistics() fetches the stats
-        HashMap<String, HashMap<String, VgpuTypesInfo>> groupDetails = resourceManager.getGPUStatistics(host);
-        if (!MapUtils.isEmpty(groupDetails)) {
-            resourceManager.updateGPUDetails(host.getId(), groupDetails);
-        }
+        refreshGpuDevices(host);
 
         // Return the list of GPU devices for the host
         List<GpuDeviceVO> gpuDevices = gpuDeviceDao.listByHostId(hostId);
         return getGpuDeviceResponseListResponse(cmd, gpuDevices, gpuDevices.size());
+    }
+
+    @Override
+    @ActionEvent(eventType = EventTypes.EVENT_GPU_MIG_CONFIGURE, eventDescription = "configuring MIG on a GPU", async = true)
+    public String configureGpuMig(ConfigureGpuMigCmd cmd) {
+        HostVO host = getGpuHost(cmd.getHostId());
+        assertGpuBusNotInUse(host, cmd.getBusAddress());
+        Answer answer = sendGpuHostCommand(host,
+                new ConfigureGpuMigCommand(cmd.getBusAddress(), cmd.isMigEnabled(), cmd.getProfiles()));
+        String layout = answer.getDetails();
+        if (cmd.isMigEnabled() && CollectionUtils.isNotEmpty(cmd.getProfiles()) && StringUtils.isBlank(layout)) {
+            throw new CloudRuntimeException(String.format(
+                    "MIG configuration on GPU %s produced no instances; the host rejected the requested profiles",
+                    cmd.getBusAddress()));
+        }
+        refreshGpuDevices(host);
+        return layout;
+    }
+
+    @Override
+    @ActionEvent(eventType = EventTypes.EVENT_GPU_SRIOV_CONFIGURE, eventDescription = "configuring SR-IOV VFs on a GPU", async = true)
+    public String configureSriovVfs(ConfigureSriovVfsCmd cmd) {
+        HostVO host = getGpuHost(cmd.getHostId());
+        assertGpuBusNotInUse(host, cmd.getBusAddress());
+        Answer answer = sendGpuHostCommand(host,
+                new ConfigureSriovVfsCommand(cmd.getBusAddress(), cmd.getNumVfs()));
+        refreshGpuDevices(host);
+        return answer.getDetails();
+    }
+
+    protected void assertGpuBusNotInUse(HostVO host, String busAddress) {
+        GpuDeviceVO device = gpuDeviceDao.findByHostIdAndBusAddress(host.getId(), busAddress);
+        if (device == null) {
+            return;
+        }
+        if (device.getVmId() != null) {
+            throw new CloudRuntimeException(String.format(
+                    "GPU %s on host %s is assigned to VM %d; detach it before reconfiguring",
+                    busAddress, host, device.getVmId()));
+        }
+        for (GpuDeviceVO child : gpuDeviceDao.listByParentGpuDeviceId(device.getId())) {
+            if (child.getVmId() != null) {
+                throw new CloudRuntimeException(String.format(
+                        "GPU %s on host %s has a partition assigned to VM %d; detach it before reconfiguring",
+                        busAddress, host, child.getVmId()));
+            }
+        }
+    }
+
+    @Override
+    @ActionEvent(eventType = EventTypes.EVENT_GPU_HOST_PREPARE, eventDescription = "preparing a GPU host", async = true)
+    public PrepareGpuHostResponse prepareGpuHost(PrepareGpuHostCmd cmd) {
+        HostVO host = getGpuHost(cmd.getHostId());
+        return prepareGpuHostInternal(host, GpuHostPrepScript.valueIn(host.getClusterId()));
+    }
+
+    protected PrepareGpuHostResponse prepareGpuHostInternal(HostVO host, String prepScript) {
+        if (StringUtils.isBlank(prepScript)) {
+            throw new InvalidParameterValueException("No GPU host preparation script is configured; set "
+                    + GpuHostPrepScript.key() + " before preparing a GPU host");
+        }
+        assertNoGpuInUseOnHost(host);
+        Answer answer = sendGpuHostCommand(host,
+                new PrepareGpuHostCommand(host.getGuid(), host.getName(), prepScript));
+        if (!(answer instanceof PrepareGpuHostAnswer)) {
+            throw new CloudRuntimeException(String.format("Unexpected GPU host preparation answer from host %s", host));
+        }
+        PrepareGpuHostAnswer prepared = (PrepareGpuHostAnswer) answer;
+        refreshGpuDevices(host);
+        PrepareGpuHostResponse response = new PrepareGpuHostResponse();
+        response.setHostId(host.getUuid());
+        response.setSuccess(prepared.getResult());
+        response.setDetails(prepared.getDetails());
+        response.setDriverVersionBefore(prepared.getDriverVersionBefore());
+        response.setDriverVersionAfter(prepared.getDriverVersionAfter());
+        response.setObjectName("preparegpuhost");
+        return response;
+    }
+
+    @Override
+    public GpuHostReadinessResponse getGpuHostReadiness(GetGpuHostReadinessCmd cmd) {
+        HostVO host = getGpuHost(cmd.getHostId());
+        Answer answer = sendGpuHostCommand(host, new GetGpuHostReadinessCommand(host.getGuid(), host.getName()));
+        if (!(answer instanceof GetGpuHostReadinessAnswer)) {
+            throw new CloudRuntimeException(String.format("Unexpected GPU readiness answer from host %s", host));
+        }
+        GetGpuHostReadinessAnswer readiness = (GetGpuHostReadinessAnswer) answer;
+        GpuHostReadinessResponse response = new GpuHostReadinessResponse();
+        response.setHostId(host.getUuid());
+        response.setNvidiaDriverVersion(readiness.getNvidiaDriverVersion());
+        response.setIommuEnabled(readiness.isIommuEnabled());
+        response.setVfioLoaded(readiness.isVfioLoaded());
+        response.setSriovCapableDevices(readiness.getSriovCapableDevices());
+        response.setFabricManagerActive(readiness.isFabricManagerActive());
+        response.setObjectName("gpuhostreadiness");
+        return response;
+    }
+
+    private HostVO getGpuHost(Long hostId) {
+        HostVO host = hostDao.findById(hostId);
+        if (host == null) {
+            throw new InvalidParameterValueException("Host not found with ID " + hostId);
+        }
+        if (!Hypervisor.HypervisorType.KVM.equals(host.getHypervisorType())) {
+            throw new InvalidParameterValueException("GPU host preparation is only supported on KVM hosts");
+        }
+        if (!Status.Up.equals(host.getStatus())) {
+            throw new InvalidParameterValueException(String.format("Host [%s] is not in Up status", host));
+        }
+        return host;
+    }
+
+    protected void assertNoGpuInUseOnHost(HostVO host) {
+        for (GpuDeviceVO device : gpuDeviceDao.listByHostId(host.getId())) {
+            if (device.getVmId() != null) {
+                throw new InvalidParameterValueException(String.format(
+                        "GPU %s on host %s is assigned to VM %d; stop or migrate the GPU VMs before preparing the host",
+                        device.getBusAddress(), host, device.getVmId()));
+            }
+        }
+    }
+
+    protected void refreshGpuDevices(HostVO host) {
+        HashMap<String, HashMap<String, VgpuTypesInfo>> groupDetails = resourceManager.getGPUStatistics(host);
+        if (!MapUtils.isEmpty(groupDetails)) {
+            resourceManager.updateGPUDetails(host.getId(), groupDetails);
+        }
+    }
+
+    private Answer sendGpuHostCommand(HostVO host, Command command) {
+        try {
+            Answer answer = agentManager.send(host.getId(), command);
+            if (answer == null || !answer.getResult()) {
+                throw new CloudRuntimeException(String.format("GPU host operation failed on host %s: %s",
+                        host, answer == null ? "no answer from agent" : answer.getDetails()));
+            }
+            return answer;
+        } catch (AgentUnavailableException | OperationTimedoutException e) {
+            throw new CloudRuntimeException(String.format("Failed to reach host %s for GPU operation", host), e);
+        }
     }
 
     @Override

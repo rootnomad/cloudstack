@@ -429,6 +429,9 @@ public class EventTypes {
     public static final String EVENT_GPU_DEVICE_CREATE = "GPU.DEVICE.CREATE";
     public static final String EVENT_GPU_DEVICE_EDIT = "GPU.DEVICE.EDIT";
     public static final String EVENT_GPU_DEVICE_DELETE = "GPU.DEVICE.DELETE";
+    public static final String EVENT_GPU_HOST_PREPARE = "GPU.HOST.PREPARE";
+    public static final String EVENT_GPU_MIG_CONFIGURE = "GPU.MIG.CONFIGURE";
+    public static final String EVENT_GPU_SRIOV_CONFIGURE = "GPU.SRIOV.CONFIGURE";
 
     // Network offerings
     public static final String EVENT_NETWORK_OFFERING_CREATE = "NETWORK.OFFERING.CREATE";
@@ -1159,6 +1162,9 @@ public class EventTypes {
         entityEventDetails.put(EVENT_GPU_DEVICE_CREATE, GpuDevice.class);
         entityEventDetails.put(EVENT_GPU_DEVICE_EDIT, GpuDevice.class);
         entityEventDetails.put(EVENT_GPU_DEVICE_DELETE, GpuDevice.class);
+        entityEventDetails.put(EVENT_GPU_HOST_PREPARE, Host.class);
+        entityEventDetails.put(EVENT_GPU_MIG_CONFIGURE, Host.class);
+        entityEventDetails.put(EVENT_GPU_SRIOV_CONFIGURE, Host.class);
 
         // Network offerings
         entityEventDetails.put(EVENT_NETWORK_OFFERING_CREATE, NetworkOffering.class);

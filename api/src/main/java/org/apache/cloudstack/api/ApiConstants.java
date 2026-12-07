@@ -473,6 +473,16 @@ public class ApiConstants {
     public static final String GPU_DISPLAY = "gpudisplay";
     public static final String GPU_DEVICE_TYPE = "gpudevicetype";
     public static final String GPU_ENABLED = "gpuenabled";
+    public static final String GPU_MIG_ENABLED = "migenabled";
+    public static final String GPU_MIG_PROFILES = "migprofiles";
+    public static final String GPU_NUM_VFS = "numvfs";
+    public static final String GPU_DRIVER_VERSION = "driverversion";
+    public static final String GPU_DRIVER_VERSION_BEFORE = "driverversionbefore";
+    public static final String GPU_DRIVER_VERSION_AFTER = "driverversionafter";
+    public static final String GPU_IOMMU_ENABLED = "iommuenabled";
+    public static final String GPU_VFIO_LOADED = "vfioloaded";
+    public static final String GPU_SRIOV_CAPABLE_DEVICES = "sriovcapabledevices";
+    public static final String GPU_FABRIC_MANAGER_ACTIVE = "fabricmanageractive";
     public static final String MAX_VGPU_PER_PHYSICAL_GPU = "maxvgpuperphysicalgpu";
     public static final String GUEST_OS_LIST = "guestoslist";
     public static final String GUEST_OS_COUNT = "guestoscount";
